@@ -97,6 +97,133 @@ func TestParse_ValidationErrors(t *testing.T) {
 	}
 }
 
+// TestScanEvidenceRejectsMalformedReports covers issue #152: malformed JSON and
+// schema-invalid ScanReport payloads are rejected with ErrInvalidReport, and a
+// rejected report stores no partial evidence rows.
+func TestScanEvidenceRejectsMalformedReports(t *testing.T) {
+	const goodHash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	withoutField := func(field, line string) string {
+		out := strings.Replace(sampleValidJSON, line, "", 1)
+		if out == sampleValidJSON {
+			t.Fatalf("helper: line for %s not found in sampleValidJSON", field)
+		}
+		return out
+	}
+
+	cases := []struct {
+		name    string
+		payload string
+		wantMsg string
+	}{
+		{"empty payload", "", "empty payload"},
+		{"malformed JSON", `{"wasm_sha256":`, "JSON decode failed"},
+		{"not a JSON object", `[]`, "JSON decode failed"},
+		{
+			"missing wasm_sha256",
+			withoutField("wasm_sha256", `"wasm_sha256": "`+goodHash+`",`+"\n"),
+			`missing required field "wasm_sha256"`,
+		},
+		{
+			"non-64-hex wasm_sha256",
+			strings.Replace(sampleValidJSON, goodHash, "not-a-64-hex-hash", 1),
+			"invalid wasm_sha256",
+		},
+		{
+			"short wasm_sha256",
+			strings.Replace(sampleValidJSON, goodHash, goodHash[:63], 1),
+			"invalid wasm_sha256",
+		},
+		{
+			"upper-case wasm_sha256",
+			strings.Replace(sampleValidJSON, goodHash, strings.ToUpper(goodHash), 1),
+			"invalid wasm_sha256",
+		},
+		{
+			"missing ruleset_version",
+			withoutField("ruleset_version", `"ruleset_version": "2026.10.1",`+"\n"),
+			`missing required field "ruleset_version"`,
+		},
+		{
+			"invalid ruleset_version",
+			strings.Replace(sampleValidJSON, "2026.10.1", "v2", 1),
+			"invalid ruleset_version",
+		},
+		{
+			"empty not_checked",
+			strings.Replace(sampleValidJSON, `"not_checked": [`+"\n"+`    "NC-AUTH-CHECKS",`+"\n"+`    "NC-RUNTIME-BEHAVIOR"`+"\n"+`  ]`, `"not_checked": []`, 1),
+			"not_checked must have at least one entry",
+		},
+		{
+			"invalid not_checked code",
+			strings.Replace(sampleValidJSON, "NC-AUTH-CHECKS", "auth-checks", 1),
+			"invalid not_checked code",
+		},
+		{
+			"missing indicators",
+			strings.Replace(sampleValidJSON, `  "indicators": [
+    {
+      "code": "S-UPGRADEABLE",
+      "informational": true
+    },
+    {
+      "code": "S-SEP41-DEVIATION",
+      "informational": true,
+      "facts": {
+        "missing": "transfer"
+      }
+    }
+  ],
+`, "", 1),
+			`missing required field "indicators"`,
+		},
+		{
+			"missing claimed_meta",
+			strings.Replace(sampleValidJSON, `,
+  "claimed_meta": {
+    "spec_present": true,
+    "sdk_version": "21.0.0",
+    "protocol_version": 21
+  }`, "", 1),
+			`missing required field "claimed_meta"`,
+		},
+		{
+			"unknown schema version field",
+			strings.Replace(sampleValidJSON, `"wasm_sha256":`, `"schema_version": "v2",`+"\n"+`  "wasm_sha256":`, 1),
+			"JSON decode failed",
+		},
+		{
+			"unknown indicator code",
+			strings.Replace(sampleValidJSON, "S-UPGRADEABLE", "S-UNKNOWN", 1),
+			"unknown code",
+		},
+		{"trailing data", sampleValidJSON + " junk", "trailing data"},
+	}
+
+	asOf := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := scanevidence.Parse([]byte(tc.payload))
+			if !errors.Is(err, scanevidence.ErrInvalidReport) {
+				t.Fatalf("Parse error = %v; want ErrInvalidReport", err)
+			}
+			if !strings.Contains(err.Error(), tc.wantMsg) {
+				t.Fatalf("Parse error = %q; want it to contain %q", err.Error(), tc.wantMsg)
+			}
+
+			fs := newFakeStore()
+			_, err = scanevidence.Ingest(context.Background(), fs, []byte(tc.payload), goodHash,
+				entity.Public, asOf, 12345, verdict.V1)
+			if !errors.Is(err, scanevidence.ErrInvalidReport) {
+				t.Fatalf("Ingest error = %v; want ErrInvalidReport", err)
+			}
+			if len(fs.evidences) != 0 || len(fs.entities) != 0 || len(fs.sources) != 0 {
+				t.Fatalf("invalid report wrote partial state: evidence=%d entities=%d sources=%d",
+					len(fs.evidences), len(fs.entities), len(fs.sources))
+			}
+		})
+	}
+}
+
 func TestTransform_InformationalCeiling(t *testing.T) {
 	rep, err := scanevidence.Parse([]byte(sampleValidJSON))
 	if err != nil {

@@ -110,6 +110,18 @@ func Parse(data []byte) (*ScanReport, error) {
 		return nil, fmt.Errorf("%w: trailing data after JSON", ErrInvalidReport)
 	}
 
+	// Schema-required fields must be present. Go leaves missing fields at their
+	// zero value, which can look like a valid value for non-string fields.
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return nil, fmt.Errorf("%w: JSON decode failed: %v", ErrInvalidReport, err)
+	}
+	for _, name := range []string{"wasm_sha256", "ruleset_version", "indicators", "not_checked", "claimed_meta"} {
+		if _, ok := fields[name]; !ok {
+			return nil, fmt.Errorf("%w: missing required field %q", ErrInvalidReport, name)
+		}
+	}
+
 	if err := r.Validate(); err != nil {
 		return nil, err
 	}
